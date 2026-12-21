@@ -299,6 +299,7 @@ public:
   {
     {
       std::unique_lock<std::mutex> lock(ts_futures_mutex_);
+      ++clear_count_;
       for (auto & kv : ts_futures_) {
         if (kv.second) {
           buffer_.cancel(*kv.second);
@@ -396,8 +397,10 @@ public:
       const auto & stamp = std::get<1>(param);
       const auto & target_frame = std::get<2>(param);
 
+      uint64_t clear_count = 0;
       {
         std::unique_lock<std::mutex> lock(ts_futures_mutex_);
+        clear_count = clear_count_;
         ts_futures_.insert({handle, std::nullopt});
       }
 
@@ -418,14 +421,26 @@ public:
 
       // If handle of future is 0 or 0xffffffffffffffffULL, waitForTransform have already called
       // the callback.
-      std::unique_lock<std::mutex> lock(ts_futures_mutex_);
-      auto iter = ts_futures_.find(handle);
-      if (iter != ts_futures_.end()) {
-        if (0 != future->getHandle() && 0xffffffffffffffffULL != future->getHandle()) {
-          iter->second.emplace(std::move(*future));
+      const bool is_pending =
+        0 != future->getHandle() && 0xffffffffffffffffULL != future->getHandle();
+      bool cleared_while_waiting = false;
+      {
+        std::unique_lock<std::mutex> lock(ts_futures_mutex_);
+        auto iter = ts_futures_.find(handle);
+        if (iter != ts_futures_.end()) {
+          if (is_pending) {
+            iter->second.emplace(std::move(*future));
+          } else {
+            ts_futures_.erase(iter);
+          }
         } else {
-          ts_futures_.erase(iter);
+          cleared_while_waiting = clear_count != clear_count_;
         }
+      }
+
+      // clear() could not cancel this request, because it had no future yet.
+      if (is_pending && cleared_while_waiting) {
+        buffer_.cancel(*future);
       }
     }
   }
@@ -764,6 +779,9 @@ private:
   ///< Store futures so their callbacks can be cancelled when the filter is cleared. A null
   // optional marks a request whose future has not returned from 'waitForTransform' yet.
   std::unordered_map<uint64_t, std::optional<tf2_ros::TransformStampedFuture>> ts_futures_;
+
+  ///< Number of calls to clear(), guarded by ts_futures_mutex_.
+  uint64_t clear_count_ = 0;
 };
 }  // namespace tf2_ros
 
